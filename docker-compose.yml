@@ -1,0 +1,145 @@
+# Team Building Portal — bản chạy đầy đủ để demo / kiểm thử / bàn giao.
+#
+#   cp .env.example .env      # rồi điền JWT_SECRET_KEY (lệnh sinh khoá ghi ngay trong file đó)
+#   docker compose up -d --build
+#
+# BẮT BUỘC có JWT_SECRET_KEY trong .env — thiếu là compose dừng với thông báo rõ ràng. Khoá demo
+# từng nằm sẵn ở đây đã bị bỏ: khoá công khai trong repo thì ai cũng tự ký được token quản trị.
+#   → http://localhost:3000   cổng web (nginx → FastAPI)
+#   → http://localhost:8025   hộp thư Mailpit: mọi email hệ thống gửi đều hiện ở đây, không đi ra ngoài
+#
+# Lần chạy đầu, backend tự migration rồi nạp dữ liệu mẫu (xem SEED_ARGS). Dữ liệu sinh bằng random có seed
+# cố định → mọi người clone về đều có **cùng một bộ dữ liệu**, báo cáo kiểm thử so được với nhau.
+# Khởi động lại container KHÔNG nạp lại (không xoá thứ tester đang làm dở).
+#
+#   docker compose down -v && docker compose up -d --build   # làm lại từ đầu với dữ liệu sạch
+#   docker compose logs -f backend                           # xem tiến trình migration + seed
+#
+# Tài khoản đăng nhập in ra trong log backend lần đầu (docker compose logs backend), và ở README.
+# Tuỳ chỉnh thêm trong .env (không bắt buộc): ví dụ GEMINI_API_KEY để bật chatbot Tibi thật.
+# Hộp thư Mailpit và (ở bản dev) cổng backend chỉ mở trên 127.0.0.1.
+
+name: teambuilding-portal
+
+services:
+  backend:
+    build: ./backend
+    image: teambuilding-portal/backend:latest
+    # .env là TUỲ CHỌN. Trước đây bắt buộc nên clone về chạy là lỗi "env file .env not found" ngay.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Mọi giá trị dưới đây THẮNG .env. Cố ý: .env của máy dev thường trỏ SMTP_HOST=127.0.0.1 và
+      # DATABASE_URL tương đối — đúng trên máy, sai trong container (127.0.0.1 là chính container).
+      APP_ENV: ${APP_ENV:-development}
+      # BẮT BUỘC đặt trong .env — không còn khoá mặc định. Khoá demo từng nằm ở đây là khoá công
+      # khai: ai có repo cũng tự ký được token Quản trị hệ thống cho mọi bản chạy quên đổi.
+      # Sinh khoá: python -c "import secrets; print(secrets.token_urlsafe(48))"
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Chua dat JWT_SECRET_KEY. Copy .env.example thanh .env roi dien khoa (xem huong dan trong file)}
+      DATABASE_URL: ${TB_DATABASE_URL:-sqlite:////app/data/sqlite/teambuilding.db}
+      UPLOAD_DIR: /app/data/uploads
+      CHROMA_PERSIST_DIR: /app/data/chromadb
+      # Mô hình embedding của chatbot (~250 MB) tải một lần vào volume, không tải lại khi tạo container mới.
+      EMBEDDING_CACHE_DIR: /app/data/models
+      OCR_SERVICE_URL: http://ocr:8000
+      # 1 worker: ChromaDB chạy nhúng chỉ một tiến trình được mở.
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
+      # Link trong email phải trỏ về cổng web của bản Docker, không phải cổng Vite lúc dev.
+      APP_PUBLIC_URL: ${TB_PUBLIC_URL:-http://localhost:3000}
+      CORS_ORIGINS: ${TB_PUBLIC_URL:-http://localhost:3000}
+
+      # --- Email → Mailpit trong cùng compose (không cần chạy SMTP riêng) ---
+      EMAIL_ENABLED: "true"
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_USER: ""
+      SMTP_PASSWORD: ""
+      # Mailpit không nói STARTTLS; để true là mọi email lỗi "STARTTLS extension not supported".
+      SMTP_STARTTLS: "false"
+      SMTP_FROM_NAME: BTC Team Building
+      SMTP_FROM_EMAIL: btc@teambuilding.local
+
+      # --- Chatbot Tibi ---
+      # Provider: "gemini" hoặc "openai" (TrollLLM, OpenAI, v.v.)
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      # API key cho LLM
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      # Base URL cho OpenAI-compatible API (ví dụ: https://chat.trollllm.xyz/v1)
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      # Tên model
+      LLM_MODEL: ${LLM_MODEL:-gpt-6.1-sol}
+      # Chỉ dùng khi LLM_PROVIDER=gemini và LLM_API_KEY trống
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+
+      # --- Dữ liệu mẫu lần đầu ---
+      SEED_ON_START: ${SEED_ON_START:-1}
+      # Nạp lại dữ liệu sạch dù DB đã có dữ liệu. Dùng một lần khi pull code mới về mà dữ liệu cũ
+      # không còn hợp luật mới: `SEED_RESET=1 docker compose up -d`. Đừng để trong .env.
+      SEED_RESET: ${SEED_RESET:-0}
+      # 70% CBNV đã đăng ký (còn 30% để thử đăng ký + email nhắc) và thêm kỳ TB2027 – Đà Nẵng để thử
+      # chuyển kỳ. Kỳ chính dừng ở "Đang mở đăng ký", chưa phân bổ gì — tester tự chạy phân bổ.
+      SEED_ARGS: ${SEED_ARGS:---registration-rate 0.7 --second-event}
+    volumes:
+      # Named volume, KHÔNG bind mount ./backend/data: SQLite WAL cần khoá file + shared memory, thứ
+      # bind mount từ ổ Windows sang container không đảm bảo → có thể hỏng DB.
+      - tb_data:/app/data
+    depends_on:
+      mailpit:
+        condition: service_started
+      ocr:
+        condition: service_started
+    # Seed lần đầu băm mật khẩu cho ~120 tài khoản bằng bcrypt, mất vài chục giây trước khi uvicorn
+    # lên. start_period của Dockerfile (40s) quá ngắn → frontend chờ "healthy" rồi bỏ cuộc.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,sys,urllib.request; r=json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4)); sys.exit(0 if r.get('status') == 'ok' else 1)"
+      interval: 15s
+      timeout: 5s
+      start_period: 180s
+      retries: 5
+    # Không publish cổng: chỉ nginx gọi được backend (điều kiện để tin X-Real-IP — cạm bẫy #17).
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    image: teambuilding-portal/frontend:latest
+    ports:
+      - "${TB_HTTP_PORT:-3000}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  ocr:
+    build: ./ocr
+    image: teambuilding-portal/ocr:latest
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.0
+
+  mailpit:
+    # SMTP giả + giao diện xem thư. Thay cho container Mailpit chạy riêng trước đây.
+    # Ghim phiên bản để mọi người chạy cùng một bản.
+    image: axllent/mailpit:v1.31.1
+    ports:
+      # Chỉ bind 127.0.0.1: hộp thư này không có mật khẩu và chứa cả thư cấp mật khẩu tạm.
+      - "127.0.0.1:${TB_MAIL_PORT:-8025}:8025"
+      # SMTP mở ra máy để backend chạy local (`uvicorn`, không Docker) cũng gửi được vào cùng Mailpit này
+      # với SMTP_HOST=127.0.0.1 trong .env. Chỉ bind 127.0.0.1 — không lộ ra mạng LAN.
+      - "127.0.0.1:${TB_SMTP_PORT:-1025}:1025"
+    environment:
+      MP_MAX_MESSAGES: "5000"
+      # Lưu thư vào volume. Mặc định Mailpit dùng file tạm → container bị tạo lại (`up --build`, đổi
+      # cấu hình) là mất hết thư đã nhận. `down -v` vẫn xoá sạch, đúng ý "làm lại từ đầu".
+      MP_DATABASE: /data/mailpit.db
+    volumes:
+      - tb_mail:/data
+    restart: unless-stopped
+
+volumes:
+  tb_data:
+  tb_mail:
